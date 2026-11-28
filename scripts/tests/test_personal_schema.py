@@ -384,10 +384,12 @@ class PairedAccounts(unittest.TestCase):
         self.assertEqual(grants[1], f"GRANT {READ} ON SCHEMA `fin_citizen_dev`.`sales` TO `a@contoso.com`")
 
     def test_the_privileged_account_must_be_a_builder_or_publisher_there(self):
-        for members, why in (({"a@contoso.com": ["fin-explorers"], "azure-a@contoso.com": ["fin-explorers"]}, "an explorer only"),
-                             ({"a@contoso.com": ["fin-explorers"]}, "no PIM account at all")):
-            with self.subTest(why=why), self.assertRaisesRegex(ValueError, "Your Azure PIM account azure-a@contoso.com is not in the Builder role"):
-                run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true"}, config=PAIRED, members=members)
+        with self.assertRaisesRegex(ValueError, "Your Azure PIM account azure-a@contoso.com is not in the Builder role"):
+            run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true"}, config=PAIRED,
+                members={"a@contoso.com": ["fin-explorers"], "azure-a@contoso.com": ["fin-explorers"]})   # an explorer only
+        with self.assertRaisesRegex(ValueError, "Your Azure PIM account azure-a@contoso.com was not found"):
+            run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true"}, config=PAIRED,
+                members={"a@contoso.com": ["fin-explorers"]})   # no PIM account at all
         _, result = run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true"}, config=PAIRED,
                         members={"azure-a@contoso.com": ["fin-publishers"], "a@contoso.com": []})
         self.assertTrue(result["created"], "a publisher counts too")
@@ -441,11 +443,18 @@ class DeleteAndRestore(unittest.TestCase):
             run({"user": "a@contoso.com", "by": "x; DROP", "schema": "cd_tmp_x", "temporary": "true", "action": "purge"}, self.MINE)
 
     def test_restore_grants_what_it_got_when_made(self):
-        sql, result = run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true", "action": "restore"}, self.MINE, config=PAIRED)
+        sql, result = run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true", "action": "restore"}, self.MINE, config=PAIRED, members=BUILDER)
         self.assertEqual(sql, ["GRANT USE SCHEMA, SELECT, MODIFY, CREATE TABLE ON SCHEMA `fin_citizen_dev`.`cd_tmp_x` TO `azure-a@contoso.com`",
                                f"GRANT {READ} ON SCHEMA `fin_citizen_dev`.`cd_tmp_x` TO `a@contoso.com`"])
         sql, _ = run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true", "action": "restore"}, self.MINE)
         self.assertEqual(sql, ["GRANT USE SCHEMA, SELECT, MODIFY, CREATE TABLE ON SCHEMA `fin_citizen_dev`.`cd_tmp_x` TO `a@contoso.com`"], "one account")
+
+    def test_restore_gives_read_and_write_only_to_a_builders_pim_account(self):
+        for members, message in (({"a@contoso.com": []}, "was not found"),
+                                 ({"a@contoso.com": [], "azure-a@contoso.com": ["fin-explorers"]}, "not in the Builder role")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                run({"user": "a@contoso.com", "schema": "cd_tmp_x", "temporary": "true", "action": "restore"}, self.MINE,
+                    config=PAIRED, members=members)
 
 
 class RequestRecord(unittest.TestCase):

@@ -159,6 +159,36 @@ was = spark.sql(f"SELECT tag_value FROM `{catalog}`.information_schema.schema_ta
 if exists and was and was[0].tag_value != kind:
     raise ValueError(f"{catalog}.{schema} is already a {was[0].tag_value} schema, not a {kind} one")
 
+# With two accounts, the privileged one must be a builder or publisher in this workspace (it reads and
+# writes the schema): one of builder_groups gives it access to the catalog, as Unity Catalog's
+# effective permissions say (group membership counts; the catalog's grants are Terraform's).
+def is_builder(account):
+    """True: a builder or publisher there; False: not one; None: no such account."""
+    from databricks.sdk import WorkspaceClient
+    try:
+        out = WorkspaceClient().api_client.do("GET", f"/api/2.1/unity-catalog/effective-permissions/catalog/{catalog}",
+                                              query={"principal": account})
+    except Exception as e:
+        if "could not find principal" in str(e).lower() or "PRINCIPAL_DOES_NOT_EXIST" in str(e):
+            return None
+        print(f"Checking {account}'s access to {catalog}: {e}")
+        raise ValueError("Your privileged account's access can't be checked just now. Try again in a minute; "
+                         "if it keeps failing, tell your platform admin.") from e
+    return bool({a.get("principal") for a in out.get("privilege_assignments") or []} & set(builder_groups))
+
+
+def check_builder():
+    """With two accounts, the privileged one reads and writes: refuse unless it is a builder or publisher there."""
+    found = is_builder(privileged)
+    if found is None:
+        raise ValueError(f"Your Azure PIM account {privileged} was not found. Ask for one through your usual access "
+                         "request, then request Builder access for it in Request workspace access, and try again.")
+    if not found:
+        raise ValueError(f"Your Azure PIM account {privileged} is not in the Builder role in this workspace. "
+                         "Request Builder access for it in Request workspace access, then try again.")
+
+
+
 def grant_to_owners(grant_full):
     """The schema's own grants, as when it was made: with two accounts, the privileged one grant_full and
     the regular one regular_privileges (read only; skipped if that account does not exist); else the
@@ -187,6 +217,8 @@ if action:
         dbutils.notebook.exit(json.dumps({"catalog": catalog, "schema": schema, "kind": "temporary", "user": user, "by": by,
                                           "action": "purge", "deleted": True}))
     if action == "restore":   # someone removed their own grants: the ones it got when it was made, again
+        if pim:
+            check_builder()   # read and write goes only to a builder's PIM account, as when it is made
         grant_to_owners(temporary_privileges)
         dbutils.notebook.exit(json.dumps({"catalog": catalog, "schema": schema, "kind": "temporary", "user": user, "by": by,
                                           "action": "restore", "granted": sorted(accounts)}))
@@ -219,26 +251,8 @@ if kind == "temporary":
         raise ValueError(f"You already have {len(live)} temporary schema{'' if len(live) == 1 else 's'}, the most you may have: "
                          f"{mine}. Ask for another once one expires.")
 
-# With two accounts, the privileged one must be a builder or publisher in this workspace (it reads and
-# writes the schema): one of builder_groups gives it access to the catalog, as Unity Catalog's
-# effective permissions say (group membership counts; the catalog's grants are Terraform's).
-def is_builder(account):
-    from databricks.sdk import WorkspaceClient
-    try:
-        out = WorkspaceClient().api_client.do("GET", f"/api/2.1/unity-catalog/effective-permissions/catalog/{catalog}",
-                                              query={"principal": account})
-    except Exception as e:
-        if "could not find principal" in str(e).lower() or "PRINCIPAL_DOES_NOT_EXIST" in str(e):
-            return False
-        print(f"Checking {account}'s access to {catalog}: {e}")
-        raise ValueError("Your privileged account's access can't be checked just now. Try again in a minute; "
-                         "if it keeps failing, tell your platform admin.") from e
-    return bool({a.get("principal") for a in out.get("privilege_assignments") or []} & set(builder_groups))
-
-
-if pim and not exists and not is_builder(privileged):
-    raise ValueError(f"Your Azure PIM account {privileged} is not in the Builder role in this workspace. "
-                     "Request Builder access for it in Request workspace access, then try again.")
+if pim and not exists:
+    check_builder()
 
 # COMMAND ----------
 
